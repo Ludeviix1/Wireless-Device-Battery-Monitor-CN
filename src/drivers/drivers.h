@@ -57,6 +57,7 @@ void PollDareu(PollContext& ctx);     // DAREU EM901X receiver / cable (split fe
 void PollDarmoshark(PollContext& ctx); // Darmoshark M3 over its 2.4 GHz receiver
 void PollAtkSerial(PollContext& ctx); // ATK N9 Pro / N9 Ultra headsets (virtual COM port)
 void PollKeychron(PollContext& ctx);  // Keychron mice, Nape Pro trackball (Link-KM receiver)
+void PollMchoseGlw(PollContext& ctx); // MCHOSE keyboards on the 3837:3033 receiver (GLW 55/AA protocol)
 void PollCherry(PollContext& ctx);    // CHERRY MX 3.0S Wireless on its 2.4 GHz dongle (046A:00EA) or USB cable (046A:00E3)
 void PollArbiter(PollContext& ctx);   // Arbiter Studio Akitsu mice on 373E (before Lamzu, same vendor id)
 void PollLamzu(PollContext& ctx);     // LAMZU mice on vendor ids 373E / 37B0
