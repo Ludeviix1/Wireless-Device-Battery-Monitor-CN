@@ -28,12 +28,17 @@ void PollDareu0037(PollContext& ctx) {
     if (feats.empty()) return;
 
     for (const HidColl* c : feats) {
+        // Two attempts with a fresh handle: reopening the collection resets any bad state left
+        // behind by an aborted control transfer (observed as rare intermittent failures).
+        for (int attempt = 0; attempt < 2; attempt++) {
         HidDev d;
-        if (!d.OpenFeatureOnly(*c)) continue;
+        bool opened = d.OpenFeatureOnly(*c);
+        if (!opened) continue;
 
-        // TargetId candidates: receiver (0), first paired device ((0+1)<<4 = 0x10), and a
-        // couple of neighbouring slots. The GET is read-only, so probing is safe.
-        for (BYTE tid : { BYTE(0x00), BYTE(0x10), BYTE(0x20), BYTE(0x01), BYTE(0x11) }) {
+        // TargetId candidates: first paired device ((0+1)<<4 = 0x10) is tried first since it
+        // is the one that answers; the rest cover receiver (0) and neighbouring slots. The
+        // GET is read-only, so probing is safe.
+        for (BYTE tid : { BYTE(0x10), BYTE(0x00), BYTE(0x20), BYTE(0x01), BYTE(0x11) }) {
             std::vector<BYTE> req(65, 0);
             req[0] = 0;      // report id (unnumbered)
             req[1] = tid;    // HDR_STATUS = TargetId
@@ -42,9 +47,12 @@ void PollDareu0037(PollContext& ctx) {
             req[4] = 0x80;   // HDR_COMMAND = GET_CMD | PWR_CMD_BAT_STATUS
             if (!d.SetFeature(req)) continue;
 
+            // Generous window: an idling 2.4 GHz keyboard may need a moment to wake up
+            // before the receiver can fetch its battery level (observed as intermittent
+            // failures with a 200 ms window).
             std::vector<BYTE> resp;
             bool got = false;
-            for (int retry = 0; retry < 20; retry++) {
+            for (int retry = 0; retry < 50; retry++) {
                 Sleep(10);
                 if (!d.GetFeature(0, resp) || resp.size() < 11) continue;
                 if ((resp[1] & 0x0F) != 2) continue;  // valid-response marker
@@ -67,5 +75,6 @@ void PollDareu0037(PollContext& ctx) {
             ctx.Add(s, vid, pid);
             return;
         }
+        }  // attempt
     }
 }
