@@ -36,10 +36,14 @@ constexpr BYTE kCmdBase = 0x04;
 constexpr BYTE kCmdProfile = 0x05;
 constexpr BYTE kBlockLen = 56;  // bytes the receiver returns from offset 0
 constexpr size_t kLevelIndex = 33;
-// One absolute deadline shared by both exchanges. An awake keyboard answers each block in well
-// under 100 ms; a sleeping one never answers at all (not even the base block), so this only bounds
-// the cost of a receiver whose keyboard is off, and stays close to a second.
+// One absolute deadline shared by both exchanges, so the fallback transport cannot double the
+// budget. An awake keyboard answers each block in well under 100 ms; a sleeping one never answers
+// at all (not even the base block), so this only bounds the cost of a receiver whose keyboard is
+// off. Each transfer underneath is bounded too: WriteFile 500 ms (HidDev::Write's default), the
+// SET_REPORT ioctl 1000 ms (hid.cpp's kCtrlTimeoutMs), and the reply wait below - which is why the
+// worst case lands a little above this deadline instead of at twice it (arithmetic in SendFrame).
 constexpr ULONGLONG kDeadlineMs = 1200;
+constexpr int kReplyWaitMs = 400;  // cap on SetOutputAndRead's read wait; awake answers arrive < 100 ms
 
 std::vector<BYTE> BuildRequest(BYTE cmd, BYTE len, USHORT offset) {
     std::vector<BYTE> f(kReportLen, 0);
@@ -55,15 +59,35 @@ std::vector<BYTE> BuildRequest(BYTE cmd, BYTE len, USHORT offset) {
     return f;
 }
 
+// A collection with an interrupt OUT pipe takes the frame through WriteFile; one that only accepts
+// SET_REPORT on the control pipe fails there with ERROR_INVALID_PARAMETER and needs the
+// read-then-send path of SetOutputAndRead, which also hands back the first reply. Both carry the
+// same 64-byte report, and a receiver that answers one of them answers the driver either way.
+// Worst case for a receiver that never answers, control-pipe path: Write fails at once, SET_REPORT
+// times out after 1000 ms, the reply wait gives up after kReplyWaitMs = 400 ms -> 1400 ms, and the
+// second exchange then finds the deadline passed and does not start. A stalled OUT pipe costs its
+// own WriteFile timeout instead (500 + 1000 + 400 = 1900 ms; a failed write that already used up the
+// budget skips the fallback). Trying both transports never doubles either number: the fallback is
+// only entered when Write failed, and one deadline bounds both exchanges.
+bool SendFrame(HidDev& d, const std::vector<BYTE>& f, std::vector<BYTE>& first, ULONGLONG deadline) {
+    if (d.Write(f)) return true;
+    const LONGLONG left = (LONGLONG)deadline - (LONGLONG)GetTickCount64();
+    if (left <= 0) return false;
+    return d.SetOutputAndRead(f, first, (int)(left < kReplyWaitMs ? left : kReplyWaitMs)) >= 0;
+}
+
 // Sends one request and collects its reply into `data`. False when the collection stays silent.
 bool Exchange(HidDev& d, BYTE cmd, ULONGLONG deadline, std::vector<BYTE>& data) {
     if (GetTickCount64() >= deadline) return false;
-    if (!d.Write(BuildRequest(cmd, kBlockLen, 0))) return false;
+    std::vector<BYTE> first;
+    if (!SendFrame(d, BuildRequest(cmd, kBlockLen, 0), first, deadline)) return false;
     for (;;) {
         const LONGLONG left = (LONGLONG)deadline - (LONGLONG)GetTickCount64();
         if (left <= 0) return false;
         std::vector<BYTE> r;
-        if (d.Read(r, (int)left) < 0) return false;
+        // The control-pipe path returns its first reply directly; everything else comes from Read().
+        if (!first.empty()) r.swap(first);
+        else if (d.Read(r, (int)left) < 0) return false;
         // Read() already dropped the leading 0 report ID: AA cmd 00 sum len offsetLE data...
         if (r.size() < 8 || r[0] != kRepMagic || r[1] != cmd) continue;
         if (r[4] != kBlockLen) continue;
