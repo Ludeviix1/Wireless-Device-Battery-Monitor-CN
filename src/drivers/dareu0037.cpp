@@ -15,19 +15,21 @@
 //       payload[6] = status, payload[7] = level (percent), payload[8] = max level (100),
 //       payload[9] = critical flag. With hid.h's GetFeature (out[0] = report id) these are
 //       out[1] (&0x0F == 2), out[7]/out[8]/out[9]/out[10].
-//   * The receiver does not strictly validate TargetId for this GET, so trying a few common
-//     values is enough; no device writes, no DFU/vendor commands are used.
+//   * The receiver does not strictly validate TargetId for this GET, so 0x10 (the first paired
+//     sub-device) is enough; no device writes, no DFU/vendor commands are used.
 #include "drivers.h"
 
 namespace {
 
-// Last level that was actually read from the receiver. An idling 2.4 GHz keyboard can leave the
-// receiver returning no valid reply for a whole poll round; without this the widget would drop
-// the device and bring it back on the next round (a visible flicker). Keep the last known value
-// for a bounded time instead, like the AirPods path does for rotated addresses.
-int g_lastPercent = -1;
-ULONGLONG g_lastOkTick = 0;
-constexpr ULONGLONG kStaleLimitMs = 10ULL * 60 * 1000;  // stop showing a value 10 min after the last real read
+// One absolute deadline for the whole driver, checked before every HID call. HidDev bounds a single
+// transfer at 1000 ms (hid.cpp's kCtrlTimeoutMs) and a transfer already in flight cannot be
+// shortened from here, so this budget bounds everything except that one call: a receiver that never
+// answers costs one timeout, and the whole function stops 600 ms (plus at most one 1000 ms call and
+// one 15 ms gap) after it starts. A warm feature transfer on this machine measures 8-55 ms, so the
+// healthy round trip is two such transfers.
+constexpr ULONGLONG kPollBudgetMs = 600;
+constexpr int kReadAttempts = 3;  // GetFeature reads per request
+constexpr int kReadGapMs = 15;    // gap before each read, so an idling keyboard can wake up
 
 }  // namespace
 
@@ -35,64 +37,52 @@ void PollDareu0037(PollContext& ctx) {
     const USHORT vid = 0x260D, pid = 0x0037;
     if (ctx.IsClaimed(vid, pid)) return;
 
-    // The battery GET lives on the collection exposing a 65-byte feature report.
-    auto feats = ctx.Find(vid, pid, [](const HidColl& c) { return c.featLen() == 65; });
-    if (feats.empty()) {
-        g_lastPercent = -1;  // receiver unplugged: forget the cached value
-        return;
-    }
+    // The battery GET lives on interface 3, usage page 0x000C / usage 0x0001, 65-byte feature
+    // report. Matching the length alone would also probe any other 65-byte feature collection the
+    // same PID exposes, i.e. talk to a collection whose protocol we do not know.
+    auto feats = ctx.Find(vid, pid, [](const HidColl& c) {
+        return c.iface == 3 && c.page() == 0x0C && c.usage() == 0x01 && c.featLen() == 65;
+    });
+    if (feats.empty()) return;
+
+    const ULONGLONG deadline = GetTickCount64() + kPollBudgetMs;
+    auto left = [&]() { return (LONGLONG)(deadline - GetTickCount64()); };
 
     int percent = -1;
     for (const HidColl* c : feats) {
-        // Two attempts with a fresh handle: reopening the collection resets any bad state left
-        // behind by an aborted control transfer (observed as rare intermittent failures).
-        for (int attempt = 0; attempt < 2 && percent < 0; attempt++) {
-            HidDev d;
-            if (!d.OpenFeatureOnly(*c)) continue;
+        HidDev d;
+        if (!d.OpenFeatureOnly(*c)) continue;
+        if (left() <= 0) break;
 
-            // TargetId candidates: first paired device ((0+1)<<4 = 0x10) is tried first since
-            // it is the one that answers; the rest cover receiver (0) and neighbouring slots.
-            // The GET is read-only, so probing is safe.
-            for (BYTE tid : { BYTE(0x10), BYTE(0x00), BYTE(0x20), BYTE(0x01), BYTE(0x11) }) {
-                std::vector<BYTE> req(65, 0);
-                req[0] = 0;      // report id (unnumbered)
-                req[1] = tid;    // HDR_STATUS = TargetId
-                req[2] = 3;      // HDR_SIZE
-                req[3] = 7;      // HDR_CLASS = CLASS_POWER
-                req[4] = 0x80;   // HDR_COMMAND = GET_CMD | PWR_CMD_BAT_STATUS
-                if (!d.SetFeature(req)) continue;
+        std::vector<BYTE> req(65, 0);
+        req[0] = 0;     // report id (unnumbered)
+        req[1] = 0x10;  // HDR_STATUS = TargetId of the first paired sub-device
+        req[2] = 3;     // HDR_SIZE
+        req[3] = 7;     // HDR_CLASS = CLASS_POWER
+        req[4] = 0x80;  // HDR_COMMAND = GET_CMD | PWR_CMD_BAT_STATUS
+        if (!d.SetFeature(req)) continue;
 
-                // Generous window: an idling 2.4 GHz keyboard may need a moment to wake up
-                // before the receiver can fetch its battery level.
-                std::vector<BYTE> resp;
-                bool got = false;
-                for (int retry = 0; retry < 50; retry++) {
-                    Sleep(10);
-                    if (!d.GetFeature(0, resp) || resp.size() < 11) continue;
-                    if ((resp[1] & 0x0F) != 2) continue;  // valid-response marker
-                    got = true;
-                    break;
-                }
-                if (!got) continue;
-
-                BYTE level = resp[8];   // percent
-                BYTE maxLv = resp[9];   // normally 100
-                if (level > 100 || maxLv == 0) continue;
-                percent = (maxLv == 100) ? level : Clamp100((int)level * 100 / maxLv);
-                break;
-            }
+        // An idling keyboard may need a moment before the receiver can fetch its level: three reads
+        // 15 ms apart cover that, instead of one long window of retries that each cost a timeout.
+        std::vector<BYTE> resp;
+        for (int i = 0; i < kReadAttempts && left() > 0; i++) {
+            Sleep(kReadGapMs);
+            if (!d.GetFeature(0, resp) || resp.size() < 11) continue;
+            if ((resp[1] & 0x0F) != 2) continue;  // valid-response marker
+            const BYTE level = resp[8];           // percent
+            const BYTE maxLv = resp[9];           // normally 100
+            if (level > 100 || maxLv == 0) continue;
+            percent = (maxLv == 100) ? level : Clamp100((int)level * 100 / maxLv);
+            break;
         }
         if (percent >= 0) break;
     }
 
-    if (percent >= 0) {
-        g_lastPercent = percent;
-        g_lastOkTick = GetTickCount64();
-    } else if (g_lastPercent >= 0 && GetTickCount64() - g_lastOkTick < kStaleLimitMs) {
-        percent = g_lastPercent;  // transient miss: keep the last known level
-    } else {
-        return;  // nothing readable and no recent value to fall back on
-    }
+    // No answer this round: report nothing rather than a cached level. A cache keyed by vendor and
+    // product id is shared by every receiver of this model (two of them overwrite each other, and
+    // unplugging one wipes the other's value) and it would show a ten-minute-old reading as current.
+    // graceSec is what keeps the last value on screen through a transient miss, for every driver.
+    if (percent < 0) return;
 
     DeviceStatus s;
     s.key = L"dareu:" + Hex4(vid) + L":" + Hex4(pid);
@@ -100,5 +90,6 @@ void PollDareu0037(PollContext& ctx) {
     s.kind = DeviceKind::Keyboard;
     s.via = L"2.4 GHz receiver";
     s.percent = percent;
+    s.graceSec = 600;  // the dongle stops answering while the keyboard sleeps
     ctx.Add(s, vid, pid);
 }
