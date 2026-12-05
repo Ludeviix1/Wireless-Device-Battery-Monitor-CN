@@ -50,6 +50,7 @@ std::vector<DeviceStatus> PollAllDevices() {
     PollAula(ctx);       // before Kysona, which shares the 3554 vendor id and would probe it first
     PollPmoWave75(ctx);  // 36B0:3002 PMOKEY WAVE 75 receiver, exact ids only
     PollDareu(ctx);
+    PollDareu0037(ctx);  // 260D:0037 TG-protocol receiver (separate product from EM901X)
     PollDarmoshark(ctx);
     PollAtkSerial(ctx);  // before Kysona, which shares the ATK vendor id
     PollAtkKeyboard(ctx);
