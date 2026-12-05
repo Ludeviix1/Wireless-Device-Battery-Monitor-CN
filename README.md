@@ -214,7 +214,7 @@ git tag v1.0.7 && git push origin v1.0.7
 ```
 Wireless-Device-Battery-Monitor-CN/
 ├─ src/                 Win32 主体：任务栏挂件、托盘、菜单、i18n
-│  └─ drivers/          72 个厂商驱动（只读电量协议）
+│  └─ drivers/          70+ 个厂商驱动（只读电量协议）
 ├─ lang/                13 种语言词条（zh-CN.txt 为中文）
 ├─ res/                 图标、清单、版本资源
 ├─ tests/               24 个单元测试

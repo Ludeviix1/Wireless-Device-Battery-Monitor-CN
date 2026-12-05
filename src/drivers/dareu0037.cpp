@@ -1,6 +1,8 @@
 // DAREU 2.4 GHz receiver 260D:0037 (PID 0037), the newer "TG" protocol used by dr.dareu.com.
-// Verified on hardware 2026-12-02: reads the keyboard battery as a percentage, matching the
-// official web driver exactly (27% vs 27% in the browser).
+// Protocol verified on hardware 2026-12-02 (read the keyboard battery as a percentage, matching the
+// official web driver: 27% vs 27%). The collection filter, the single TargetId 0x10 and the 3 x 15 ms
+// read window in this file were tightened after review and are NOT yet verified on hardware: if the
+// level never appears on a real receiver, raise kReadAttempts/kReadGapMs before widening the filter.
 //
 // Protocol (reverse engineered from https://dr.dareu.com/js/device/tgdevice.js, v1.3.26):
 //   * 65-byte feature report on the IF with FeatureReportByteLength == 65 (USB interface 3,
