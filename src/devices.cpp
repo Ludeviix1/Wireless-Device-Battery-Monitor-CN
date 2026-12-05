@@ -78,6 +78,7 @@ std::vector<DeviceStatus> PollAllDevices() {
     PollRog(ctx);
     PollZowie(ctx);
     PollRoyalKludge(ctx);
+    PollMchoseGlw(ctx);  // 3837:3033 keyboards (GLW); before PollMchose, same vendor id
     PollMchose(ctx);
     PollRapoo(ctx);
     PollAreson(ctx);
