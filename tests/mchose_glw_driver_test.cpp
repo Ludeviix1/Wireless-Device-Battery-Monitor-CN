@@ -5,10 +5,14 @@
 #include <cstdio>
 
 namespace {
-std::vector<std::vector<std::vector<BYTE>>> script;  // replies queued per Write call
-std::vector<std::vector<BYTE>> writes, pending;
+std::vector<std::vector<std::vector<BYTE>>> script;  // replies queued per delivered frame
+std::vector<std::vector<BYTE>> writes, fallbackFrames;  // frames passed to Write / SetOutputAndRead
+std::vector<std::vector<BYTE>> pending;
+size_t scripted = 0;
 int opens = 0;
+int fallbacks = 0;
 bool openOk = true;
+bool writeOk = true;  // false: no interrupt OUT pipe, WriteFile fails like it does on the receiver
 
 HidColl Collection(USHORT pid = 0x3033, USHORT page = 0x0001, USHORT usage = 0x0000, USHORT len = 65) {
     HidColl c;
@@ -43,8 +47,11 @@ std::vector<BYTE> Reply(BYTE cmd, int level = -1, bool charging = false, BYTE le
 PollContext Poll(std::vector<std::vector<std::vector<BYTE>>> perWrite, std::vector<HidColl> colls = { Collection() }) {
     script = std::move(perWrite);
     writes.clear();
+    fallbackFrames.clear();
     pending.clear();
+    scripted = 0;
     opens = 0;
+    fallbacks = 0;
     PollContext ctx;
     ctx.colls = std::move(colls);
     PollMchoseGlw(ctx);
@@ -64,9 +71,24 @@ void HidDev::Close() { h_ = INVALID_HANDLE_VALUE; }
 void HidDev::Flush() { pending.clear(); }
 bool HidDev::Write(const std::vector<BYTE>& data, int) {
     writes.push_back(data);
-    size_t i = writes.size() - 1;
-    if (i < script.size()) pending = script[i];
+    if (!writeOk) return false;  // ERROR_INVALID_PARAMETER: the collection has no interrupt OUT pipe
+    size_t i = scripted++;
+    pending = i < script.size() ? script[i] : std::vector<std::vector<BYTE>>{};
     return true;
+}
+// The control-pipe fallback: arm the read, then send the same report as SET_REPORT. Returns the
+// first reply with the "no report ID" byte dropped, like src/hid.cpp does.
+int HidDev::SetOutputAndRead(const std::vector<BYTE>& data, std::vector<BYTE>& out, int timeoutMs) {
+    assert(timeoutMs > 0 && timeoutMs <= 1200);
+    ++fallbacks;
+    fallbackFrames.push_back(data);
+    size_t i = scripted++;
+    pending = i < script.size() ? script[i] : std::vector<std::vector<BYTE>>{};
+    if (pending.empty()) return -1;
+    out = pending.front();
+    pending.erase(pending.begin());
+    if (!out.empty() && out[0] == 0) out.erase(out.begin());
+    return (int)out.size();
 }
 int HidDev::Read(std::vector<BYTE>& out, int timeoutMs) {
     assert(timeoutMs > 0 && timeoutMs <= 1200);
@@ -186,6 +208,23 @@ int main() {
     ctx = Poll(ok_script());
     assert(ctx.out.empty() && writes.empty());
     openOk = true;
+
+    // Same receiver, but the collection has no interrupt OUT pipe (the case the USBPcap trace shows:
+    // WriteFile fails and M HUB sends SET_REPORT). The driver must fall back to the control pipe and
+    // parse the same reading out of the reply that path returns.
+    writeOk = false;
+    ctx = Poll({ { Reply(0x04) }, { Reply(0x05, 92, true) } });
+    assert(fallbacks == 2 && fallbackFrames.size() == 2);
+    assert(fallbackFrames[0] == baseReq && fallbackFrames[1] == profileReq);
+    assert(ctx.out.size() == 1 && ctx.out[0].percent == 92 && ctx.out[0].charging);
+    assert(ctx.IsClaimed(0x3837, 0x3033));
+
+    // Control-pipe fallback with a sleeping keyboard: the SET_REPORT is never answered, so nothing is
+    // reported and nothing is claimed - the same outcome as the silent Write path.
+    ctx = Poll({});
+    assert(fallbacks == 1);
+    assert(ctx.out.empty() && !ctx.IsClaimed(0x3837, 0x3033));
+    writeOk = true;
 
     std::puts("mchose_glw driver test passed");
     return 0;

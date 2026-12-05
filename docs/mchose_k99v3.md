@@ -70,12 +70,16 @@ AA 05 00 38 38 00 00 ... 5F ...
 
 ## Timeouts
 
-Both exchanges share one absolute deadline (`kDeadlineMs` = 1200 ms). An awake
-keyboard answers each block in well under 100 ms. A sleeping keyboard is not
-answered at all — not even by `cmd 04` — and starts answering again on the next
-key press, so a timeout means "asleep", not "unsupported". The single deadline
-keeps the cost of an idle receiver around one second, inside the 4-second limit
-in `CONTRIBUTING.md`.
+Both exchanges share one absolute deadline (`kDeadlineMs` = 1200 ms), and it is checked before each
+exchange, so adding the control-pipe fallback does not double the budget. An awake keyboard answers
+each block in well under 100 ms. A sleeping keyboard is not answered at all — not even by `cmd 04` —
+and starts answering again on the next key press, so a timeout means "asleep", not "unsupported".
+
+Worst case for a receiver that stays silent, control-pipe path: `Write` fails at once, the
+`SET_REPORT` ioctl times out after 1000 ms (`kCtrlTimeoutMs`), the reply wait gives up after
+`kReplyWaitMs` = 400 ms, i.e. **1400 ms**; the second block then finds the deadline passed and is not
+sent. If the collection has an OUT pipe that stalls, `WriteFile`'s own 500 ms timeout replaces the
+instant failure: **1900 ms**. Both numbers are inside the 4-second limit in `CONTRIBUTING.md`.
 
 `graceSec` is 1800 s: the receiver stops relaying while the keyboard sleeps, and
 the last reading is kept instead of dropping the keyboard from the list.
@@ -85,8 +89,13 @@ the last reading is kept instead of dropping the keyboard from the list.
 The bytes come from a USBPcap trace of M HUB (the vendor's web driver, served
 from `www.mchose.com.cn`) talking to the same receiver, plus the corresponding
 decoder in that bundle. The trace showed all writes as `SET_REPORT` on the
-control pipe: the collections have no interrupt OUT pipe, so `WriteFile` fails
-there with `ERROR_INVALID_PARAMETER` and only `HidD_SetOutputReport` works. The
+control pipe, which is why the driver supports both transports: `HidDev::Write`
+(the interrupt OUT pipe) first, and `HidDev::SetOutputAndRead` (arm the read,
+then `SET_REPORT` on the control pipe) when the write fails. The first version
+of this driver only sent through `WriteFile` and still produced the 92 % / 95 % readings reported
+in the PR on the reporter's K99 V3, so at least that path works on real hardware for some receiver
+firmware; the **control-pipe fallback is implemented from the trace and covered by the stubbed
+test, not by a reading on a device**. The
 third-party note `myfinder-device-battery`, `engine/upstream-protocols.md`,
 documents the same layout for the G87 V2, which is how the `data[33]` position
 was cross-checked before it was confirmed on the K99 V3.
