@@ -6,6 +6,15 @@
 //   reply   [20 01 00 level ... sum]    level in percent; same checksum
 // The keyboard only reports its level while it is switched to 2.4G mode. The protocol is read-only.
 // From github.com/donglover69/sonix-keyboard-studio (README, "2.4G dongles").
+//
+// Colorful 青羽98 Pro (QY98 Pro) keyboards share the same 05AC:024F dongle and FF60:0061
+// collection but speak a different read-only protocol:
+//   request [AA 10 08 18 00 00 01 00 ...]  (33 bytes incl. report id 0)
+//   reply   [55 10 08 18 ... charging level ...]  level at offset 25, charging flag at offset 26
+//                                                  (0 = discharging, non-zero = charging)
+// Verified against a Colorful 青羽98 Pro keyboard (78% reported). The keyboard does NOT answer while asleep:
+// it must be woken by pressing a key. Queries cannot wake it, so a sleeping keyboard is simply
+// reported as disconnected; graceSec keeps the last known level for a while.
 #include "drivers.h"
 
 namespace {
@@ -41,6 +50,34 @@ int QueryLevel(HidDev& d) {
     }
 }
 
+// Colorful 青羽98 Pro variant: AA 10 08 18 request, 55 10 08 18 reply, level at byte 25,
+// charging flag at byte 26 (0 = discharging, non-zero = charging).
+// A single query is enough when the keyboard is awake. It does NOT respond while asleep and
+// cannot be woken by software (only by pressing a key), so there is no point in a long
+// retry loop here: one short attempt keeps a sleeping keyboard from stalling the poll thread.
+// Returns the level (0..100) or -1; writes the charging flag through *charging when provided.
+int QueryLevelQy98(HidDev& d, bool* charging = nullptr) {
+    std::vector<BYTE> req(1 + kLen, 0);  // [0] = report id 0
+    req[1] = 0xAA;
+    req[2] = 0x10;
+    req[3] = 0x08;
+    req[4] = 0x18;
+    req[7] = 0x01;
+    d.Flush();
+    if (!d.Write(req)) return -1;
+    ULONGLONG end = GetTickCount64() + 800;
+    for (;;) {
+        int left = (int)((LONGLONG)end - (LONGLONG)GetTickCount64());
+        if (left <= 0) return -1;
+        std::vector<BYTE> r;
+        int n = d.Read(r, left);
+        if (n < 0) return -1;
+        if (n < 27 || r[0] != 0x55 || r[1] != 0x10 || r[2] != 0x08 || r[3] != 0x18) continue;
+        if (charging) *charging = r[26] != 0;
+        return r[25];  // 0..100
+    }
+}
+
 std::wstring KeyboardName(const HidColl& c) {
     std::wstring name = HidProduct(c);
     const std::wstring suffix = L" 2.4G";
@@ -60,9 +97,12 @@ void PollSonix(PollContext& ctx) {
              })) {
             HidDev d;
             if (!d.Open(*c)) continue;
-            // The first request can go unanswered while the 2.4 GHz link wakes up; retry once.
+            // Keep the original SONiX query and its wake-up retry unchanged, then fall back
+            // to the Colorful 青羽98 Pro variant only if both attempts fail.
             int level = QueryLevel(d);
             if (level < 0) level = QueryLevel(d);
+            bool charging = false;
+            if (level < 0) level = QueryLevelQy98(d, &charging);
             if (level < 0) continue;
             DeviceStatus s;
             s.key = L"sonix:" + Hex4(vid) + L":" + Hex4(pid);
@@ -71,6 +111,7 @@ void PollSonix(PollContext& ctx) {
             s.via = L"2.4 GHz receiver";
             s.connected = level >= 1 && level <= 100;  // 0: keyboard off, out of range or in another mode
             if (s.connected) s.percent = level;
+            s.charging = s.connected && charging;
             s.graceSec = 1800;  // keep the last value if a sleeping keyboard stops answering
             ctx.Add(s, vid, pid);
             break;
